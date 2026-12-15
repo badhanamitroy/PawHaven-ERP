@@ -1,0 +1,18 @@
+# U0-02 — Defect and Recovery Register
+
+| ID | File(s) Affected | Root Cause | Fix Applied | Verification Evidence |
+|---|---|---|---|---|
+| **U0-DEF-01** | `resources/views/marketplace/show.blade.php` (line 1) | `@php($isCustomerDashboardUser = auth()->check() && auth()->user()->isCustomer())` contained nested `()`, causing Blade's `storePhpBlocks` to leave `<?php(` unclosed until `@endphp` on line 242, breaking `@auth`/`@endauth` and causing `ParseError: unexpected token "endif"` | Replaced inline `@php(...)` with `@php ... @endphp` block | `ListingImageUrlTest` & `ListingVisibilityAndFavoritesTest`: **13 passed, 45 assertions** (**PASS**) |
+| **U0-DEF-02** | `app/Models/User.php`, `Branch.php`, `Company.php`, `BusinessMembership.php`, `AdoptionInquiry.php` | `@property int` docblocks conflicted with Larastan's `int<0, max>` inference for unsigned foreign keys in Phase 3B models/services | Updated `@property` annotations to `int<0, max>` (`int<0, max>|null` for nullable `branch_id` and `$relayedFromMessageId`) | PHPStan Phase 3B errors dropped to **0** (**PASS**) |
+| **U0-DEF-03** | `app/Http/Controllers/Customer/AdoptionListingController.php`, `app/Services/InAppNotificationService.php` | Redundant `?->` on left-hand side of `??` (`nullsafe.neverNull`) | Replaced `$branch?->company_id ??` and `$newCoordinator?->... ??` with `->` on left of `??` | PHPStan **0** errors in both files (**PASS**) |
+| **U0-DEF-04** | `app/Services/AdoptionCaseService.php` (line 75) | `->map(fn (BusinessMembership $m): ?User => $m->user)` had unused nullable return type (`return.unusedType`) | Updated closure return type to `: User` | PHPStan **0** errors in `AdoptionCaseService` (**PASS**) |
+| **U0-DEF-05** | `app/Services/SalesReportingService.php` (lines 181, 210) | Aggregate `selectRaw` queries on `Order` returned `Order` models missing dynamic properties (`order_count`, `order_value_minor`, `cancelled_order_value_minor`) | Added `->toBase()->get()` so aggregate rows return `stdClass` | PHPStan **0** errors; `SalesReportingTest` **PASS** |
+| **U0-DEF-06** | `database/seeders/ShopSeeder.php`, `DemoAccountsSeeder.php`, `MarketplaceSeeder.php` | Removing `?->` on `$this->command` fixed PHPStan `nullsafe.neverNull` but caused `Call to a member function warn() on null` in `ShopSeederTest` when run outside Artisan | Replaced with `optional($this->command)->warn(...)` / `info(...)` | `ShopSeederTest`: **3 passed, 9 assertions**; PHPStan **0** errors (**PASS**) |
+| **U0-DEF-07** | `tests/Feature/PetMarketplace/CoordinatorAdoptionCaseTest.php`, `CustomerAdoptionFoundationTest.php`, `CustomerAdoptionInquiryTest.php` | Unused imports flagged by Pint (`no_unused_imports`) | Formatted with `pint` | `pint --test` on all U0-modified & Phase 3B test files: **PASS** |
+
+---
+
+## Remaining Non-U0 / Pre-Existing Items (Not Modified)
+1. **8 `302` Failures in Full PHPUnit Suite:** `DeviceSessionTest` (3), `Batch24NotificationCentreTest` (1), `InertiaAccountSettingsTest` (1), `ProfileUpdateTest` (3) — pre-existing controller redirects sending verified customers from `/settings/*` and `/notifications` to `dashboard#*`.
+2. **Missing PHP `gd` Extension:** `CustomerAdoptionListingTest::test_image_upload_validation_limits_and_safe_deletion` fails with `GD extension is not installed` on `D:\php85`.
+3. **4 Pre-Existing PHPStan Items:** `FulfilmentService.php` (lines 61, 225: `instanceof.alwaysTrue` defensive runtime guard), `PricingService.php` (line 584: intentional `lockForUpdate()->get(['id'])->count()`), `2026_11_15_000000_add_business_integrity_guards.php` (line 411: historical applied migration).

@@ -1,0 +1,179 @@
+name: mysql-stage-0-1-verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mysql-84-stage-0-1:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password_placeholder
+          MYSQL_DATABASE: pawhaven_verify_u0
+          MYSQL_USER: pawhaven_ci
+          MYSQL_PASSWORD: ci_user_password_placeholder
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -pci_root_password_placeholder"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: testing
+      APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: pawhaven_verify_u0
+      DB_USERNAME: root
+      DB_PASSWORD: ci_root_password_placeholder
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP 8.5 with pdo_mysql
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, ctype, curl, dom, fileinfo, filter, mbstring, openssl, pdo, pdo_mysql, pdo_sqlite, session, tokenizer, xml, zip
+          tools: composer:v2
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Stage 0 — Verify MySQL 8.4 engine, charset, and collation
+        run: |
+          php -r '
+            $pdo = new PDO(
+              "mysql:host=127.0.0.1;port=3306;dbname=pawhaven_verify_u0;charset=utf8mb4",
+              getenv("DB_USERNAME"),
+              getenv("DB_PASSWORD"),
+              [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+            );
+            $version = $pdo->query("SELECT VERSION()")->fetchColumn();
+            $engine = $pdo->query("SHOW VARIABLES LIKE \"default_storage_engine\"")->fetch(PDO::FETCH_ASSOC)["Value"] ?? "";
+            $schema = $pdo->query("SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = \"pawhaven_verify_u0\"")->fetch(PDO::FETCH_ASSOC);
+            echo "MySQL Version: {$version}\n";
+            echo "Default Engine: {$engine}\n";
+            echo "Charset/Collation: {$schema[\"DEFAULT_CHARACTER_SET_NAME\"]} / {$schema[\"DEFAULT_COLLATION_NAME\"]}\n";
+            if (!str_starts_with((string) $version, "8.4.")) {
+              fwrite(STDERR, "Expected MySQL 8.4.x, got {$version}\n");
+              exit(1);
+            }
+            if (strtoupper((string) $engine) !== "INNODB") {
+              fwrite(STDERR, "Expected InnoDB default engine, got {$engine}\n");
+              exit(1);
+            }
+          '
+
+      - name: Stage 1 — Run fresh migrations (35/35)
+        run: |
+          php artisan migrate --force
+          php artisan migrate:status
+
+      - name: Stage 1 — Verify generated columns, triggers, indexes, and FKs
+        run: |
+          php -r '
+            $pdo = new PDO(
+              "mysql:host=127.0.0.1;port=3306;dbname=pawhaven_verify_u0;charset=utf8mb4",
+              getenv("DB_USERNAME"),
+              getenv("DB_PASSWORD"),
+              [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+            );
+
+            $migCount = (int) $pdo->query("SELECT COUNT(*) FROM migrations")->fetchColumn();
+            echo "Applied migrations: {$migCount}\n";
+            if ($migCount !== 35) {
+              fwrite(STDERR, "Expected 35 migrations, found {$migCount}\n");
+              exit(1);
+            }
+
+            $nonInno = $pdo->query("SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = \"pawhaven_verify_u0\" AND ENGINE <> \"InnoDB\"")->fetchAll(PDO::FETCH_ASSOC);
+            if ($nonInno !== []) {
+              fwrite(STDERR, "Non-InnoDB tables found: " . json_encode($nonInno) . "\n");
+              exit(1);
+            }
+
+            $genCols = $pdo->query("SELECT TABLE_NAME, COLUMN_NAME, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = \"pawhaven_verify_u0\" AND EXTRA LIKE \"%GENERATED%\" ORDER BY TABLE_NAME, COLUMN_NAME")->fetchAll(PDO::FETCH_ASSOC);
+            echo "Generated columns: " . json_encode($genCols) . "\n";
+            if (count($genCols) < 3) {
+              fwrite(STDERR, "Expected at least 3 generated columns\n");
+              exit(1);
+            }
+
+            $triggers = $pdo->query("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = \"pawhaven_verify_u0\" ORDER BY TRIGGER_NAME")->fetchAll(PDO::FETCH_ASSOC);
+            echo "Triggers: " . json_encode($triggers) . "\n";
+            $expectedTriggers = [
+              "business_memberships_guard_insert",
+              "business_memberships_guard_update",
+              "invitations_branch_company_guard_insert",
+              "invitations_branch_company_guard_update",
+            ];
+            $actualTriggerNames = array_column($triggers, "TRIGGER_NAME");
+            foreach ($expectedTriggers as $t) {
+              if (!in_array($t, $actualTriggerNames, true)) {
+                fwrite(STDERR, "Missing expected trigger: {$t}\n");
+                exit(1);
+              }
+            }
+
+            $fks = $pdo->query("SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = \"pawhaven_verify_u0\" AND CONSTRAINT_NAME = \"business_memberships_branch_company_fk\"")->fetchAll(PDO::FETCH_ASSOC);
+            if ($fks === []) {
+              fwrite(STDERR, "Missing composite FK business_memberships_branch_company_fk\n");
+              exit(1);
+            }
+            echo "Stage 1 schema & trigger verification passed.\n";
+          '
+
+      - name: Stage 1 — Full rollback (--step=35) and verify schema removal
+        run: |
+          php artisan migrate:rollback --step=35 --force
+          php -r '
+            $pdo = new PDO(
+              "mysql:host=127.0.0.1;port=3306;dbname=pawhaven_verify_u0;charset=utf8mb4",
+              getenv("DB_USERNAME"),
+              getenv("DB_PASSWORD"),
+              [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+            );
+            $tables = $pdo->query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = \"pawhaven_verify_u0\"")->fetchAll(PDO::FETCH_COLUMN);
+            $triggers = $pdo->query("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = \"pawhaven_verify_u0\"")->fetchAll(PDO::FETCH_COLUMN);
+            $migCount = (int) $pdo->query("SELECT COUNT(*) FROM migrations")->fetchColumn();
+            echo "Tables after rollback: " . json_encode($tables) . "\n";
+            echo "Triggers after rollback: " . json_encode($triggers) . "\n";
+            echo "Migrations rows after rollback: {$migCount}\n";
+            if ($tables !== ["migrations"] || $triggers !== [] || $migCount !== 0) {
+              fwrite(STDERR, "Rollback did not cleanly remove all tables/triggers!\n");
+              exit(1);
+            }
+          '
+
+      - name: Stage 1 — Re-run migrations after rollback and verify integrity
+        run: |
+          php artisan migrate --force
+          php -r '
+            $pdo = new PDO(
+              "mysql:host=127.0.0.1;port=3306;dbname=pawhaven_verify_u0;charset=utf8mb4",
+              getenv("DB_USERNAME"),
+              getenv("DB_PASSWORD"),
+              [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+            );
+            $migCount = (int) $pdo->query("SELECT COUNT(*) FROM migrations")->fetchColumn();
+            $triggers = $pdo->query("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = \"pawhaven_verify_u0\"")->fetchAll(PDO::FETCH_COLUMN);
+            if ($migCount !== 35 || count($triggers) !== 4) {
+              fwrite(STDERR, "Re-migration integrity check failed: migrations={$migCount}, triggers=" . count($triggers) . "\n");
+              exit(1);
+            }
+            echo "Re-migration verified: 35/35 migrations, 4/4 triggers.\n";
+          '

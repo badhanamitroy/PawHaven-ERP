@@ -1,0 +1,34 @@
+<?php
+
+namespace Tests;
+
+use App\Services\CompanyConfigService;
+use App\Services\SettingsService;
+use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
+use Laravel\Fortify\Features;
+
+abstract class TestCase extends BaseTestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        SettingsService::resetCache();
+        CompanyConfigService::resetCache();
+    }
+
+    protected function tearDown(): void
+    {
+        SettingsService::resetCache();
+        CompanyConfigService::resetCache();
+
+        parent::tearDown();
+    }
+
+    protected function skipUnlessFortifyHas(string $feature, ?string $message = null): void
+    {
+        if (! Features::enabled($feature)) {
+            $this->markTestSkipped($message ?? "Fortify feature [{$feature}] is not enabled.");
+        }
+    }
+}

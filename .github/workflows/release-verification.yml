@@ -1,0 +1,62 @@
+name: release-verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-release-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, ctype, curl, dom, fileinfo, filter, mbstring, openssl, pdo, pdo_mysql, pdo_sqlite, session, tokenizer, xml, zip
+          tools: composer:v2
+          coverage: none
+
+      - name: Verify PHP version and required extensions
+        run: |
+          php -v
+          php -r '
+            $required = ["bcmath","ctype","curl","dom","fileinfo","filter","mbstring","openssl","PDO","pdo_mysql","pdo_sqlite","session","tokenizer","xml","zip"];
+            $loaded = array_map("strtolower", get_loaded_extensions());
+            $missing = array_filter($required, fn ($ext) => !in_array(strtolower($ext), $loaded, true));
+            if ($missing !== []) {
+              fwrite(STDERR, "Missing extensions: " . implode(", ", $missing) . PHP_EOL);
+              exit(1);
+            }
+            echo "All required PHP extensions verified." . PHP_EOL;
+          '
+
+      - name: Validate Composer manifest and lockfile
+        run: composer validate --strict
+
+      - name: Install production PHP dependencies
+        run: composer install --no-dev --prefer-dist --no-interaction --no-progress
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build production Vite assets
+        run: |
+          npm ci
+          npm run build
+          test -f public/build/manifest.json
